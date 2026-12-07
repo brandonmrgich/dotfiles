@@ -1,0 +1,460 @@
+#!/usr/bin/env zsh
+# ---
+# label: TOOL
+# role: retires worktree lanes whose PR is merged or abandoned. For each one it tears down
+#   the lane's dev stack by its compose project name, removes the worktree and its local
+#   branch, and closes the row in ~/.claude/worktree-registry.json. It is the counterpart of
+#   `autopilot --tidy` for lanes autopilot didn't make.
+# invariants:
+#   - A lane is taken only when all of this holds: its registry row says merged or
+#     abandoned; its PR is no longer open; the tree is on the row's branch, clean, and at
+#     the PR's last head; and the tree has a .dev-stack.json naming its stack. Anything else
+#     is kept and reported, and nothing about it is changed.
+#   - No .dev-stack.json means keep (owner, 2026-11-24). .env.local only cross-checks the
+#     project name; it never stands in for the state file.
+#   - The stack goes by project name only: the containers, networks and volumes labelled
+#     com.docker.compose.project=<name>, in the daemon the state file names. The lane's own
+#     scripts and compose file are never run or read.
+#   - The registry and the tree's files are sandbox-writable, so they only name candidates.
+#     The tree must be a linked worktree of the repo, directly under <repo>-worktrees or
+#     <repo>/.claude/worktrees, with standard git links. The project name must be one no
+#     other worktree of the repo names, and every container of it must have been started
+#     from inside the tree.
+#   - The main checkout is never a lane, whatever a row says.
+#   - A local branch is deleted without --delete-unmerged only when GitHub says the PR
+#     merged into the default branch. With the tree at the PR's last head, that proves the
+#     branch holds nothing the merge didn't take. Ancestry can't prove it: a rebase merge
+#     gives the commits new SHAs.
+#   - Rows whose notes start "autopilot" belong to `autopilot --tidy` and are never taken.
+#   - All git goes through sgit, after git_config_ok. That block is a copy of autopilot's
+#     and tests/lane-tidy.test.zsh fails when the two differ.
+#   - The stack is torn down first and the tree is removed only once nothing of the stack
+#     is left. A failure in between leaves the tree, the branch and the row as they were.
+#     A locked tree is skipped before that, because git would refuse to remove it after
+#     its stack was gone.
+#   - The registry row is found again at write time by the rule that picked it (the last
+#     merged or abandoned row for the tree that names its branch), never by an index read
+#     earlier: other sessions add rows while this runs.
+# gotchas:
+#   - Run it from the owner's terminal. A sandboxed session can't write .git/worktrees of a
+#     repo it isn't rooted in, and it can't see docker.
+#   - Never name a variable `path` or `status` here: zsh ties the first to $PATH and the
+#     second is read-only.
+#   - DOCKER_HOST and DOCKER_CONTEXT are dropped for every docker call, so the daemon is
+#     always the one the state file names, not the one the terminal happens to point at.
+#   - A stack whose runtime changed (colima, then Docker Desktop) may have left a volume in
+#     the other daemon. Only the daemon in the state file is cleaned.
+#   - git_config_ok refuses a repo config key outside its allowlist and names it. Widen
+#     cfg_ok_pat here and in autopilot together.
+# last-touched: 2026-12-07
+# ---
+emulate -R zsh
+
+# ---- git a sandboxed session can't steer -----------------------------------------------
+# -c overrides can't neutralize every exec-capable key (a filter driver plus
+# .git/info/attributes, for one), so git_config_ok's allowlist is the real defence and sgit
+# is belt and braces. Data keys only: nothing on the list names a command, filter or hook.
+cfg_ok_pat='(core.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|hookspath)|extensions.(worktreeconfig|objectformat|refstorage)|remote.*.(url|pushurl|fetch|gh-resolved|prune|tagopt)|branch.*.(remote|merge|rebase|pushremote|description|vscode-merge-base)|lfs.repositoryformatversion|user.(name|email)|pull.(rebase|ff)|push.(default|autosetupremote)|fetch.prune|init.defaultbranch)'
+
+sgit() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    command git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
+
+# find_git <dir>: reply=(top common-gitdir [per-tree-gitdir]) for the checkout holding dir.
+# Reads the .git links itself, so no git runs before git_config_ok.
+find_git() {
+  local d=${1:A} link c
+  reply=()
+  while :; do
+    if [[ -L $d/.git ]]; then return 1
+    elif [[ -d $d/.git ]]; then reply=($d $d/.git); return 0
+    elif [[ -f $d/.git ]]; then
+      link=$(<$d/.git); link=${link#gitdir: }
+      [[ $link == /* ]] || link=$d/$link
+      [[ -d $link && -f $link/commondir ]] || return 1
+      c=$(<$link/commondir); [[ $c == /* ]] || c=$link/$c
+      reply=($d ${c:A} ${link:A}); return 0
+    fi
+    [[ $d == / ]] && return 1
+    d=${d:h}
+  done
+}
+
+# git_config_ok <common-gitdir> [per-tree-gitdir]: 0 when every key in its config files is
+# on cfg_ok_pat. Parses with `git config --file --no-includes -z` from /, which runs nothing.
+# Two keys are data only for some values, so their values are checked too:
+#   - core.hookspath: only in the common config, and only pointing at its own hooks dir
+#     (MusicPortfolio sets it that way). Anywhere else it picks the hooks git runs.
+#   - remote.*.url|pushurl: only https://github.com/OWNER/REPO or git@github.com:OWNER/REPO.
+#     ext::, file paths and the like make a push or fetch run or write something else.
+git_config_ok() {
+  local f out e k v
+  local -a bad files=($1/config $1/config.worktree)
+  local url_re='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  [[ -n ${2:-} ]] && files+=($2/config.worktree)
+  for f in $files; do
+    [[ -e $f || -L $f ]] || continue
+    [[ -f $f && ! -L $f ]] || { print -u2 -r -- "lane-tidy: $f isn't a plain file"; return 1 }
+    out=$(cd / && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 command git config --file "$f" --no-includes -z --list) \
+      || { print -u2 -r -- "lane-tidy: can't parse $f"; return 1 }
+    for e in ${(ps:\0:)out}; do
+      k=${e%%$'\n'*}
+      [[ $e == *$'\n'* ]] && v=${e#*$'\n'} || v=''
+      if [[ $k != ${~cfg_ok_pat} ]]; then bad+=("$k ($f)")
+      elif [[ $k == core.hookspath ]]; then
+        [[ $f == $1/config && $v == /* && ${v:A} == ${1:A}/hooks ]] || bad+=("$k=$v ($f)")
+      elif [[ $k == remote.*.(url|pushurl) ]]; then
+        [[ $v =~ $url_re ]] || bad+=("$k=$v ($f)")
+      fi
+    done
+  done
+  (( $#bad )) || return 0
+  print -u2 -r -- "lane-tidy: git config key(s) outside the allowlist: ${(j:, :)bad}"
+  return 1
+}
+
+# ---- arguments -------------------------------------------------------------------------
+usage() {
+  cat <<'EOF'
+lane-tidy: retire worktree lanes whose PR is merged or abandoned
+
+  lane-tidy [--dry-run] [--delete-unmerged] [--lane NAME]... [REPO]
+
+  REPO               the repo's main checkout (default: the one holding the current folder)
+  --dry-run          print what it would do and change nothing
+  --lane NAME        only the lane whose folder is NAME (repeatable)
+  --delete-unmerged  also delete the local branch of a lane whose PR was closed unmerged, or
+                     merged into a branch other than the default one. Without it the tree
+                     goes and the branch stays.
+
+For each lane it tears down the dev stack named in the tree's .dev-stack.json (containers,
+networks and volumes of that compose project), removes the worktree and its local branch,
+and closes the row in ~/.claude/worktree-registry.json.
+
+A lane is taken only when its registry row says merged or abandoned, its PR is no longer
+open, and the tree is on the row's branch, clean, at the PR's last head, with a
+.dev-stack.json. Anything else is kept and reported. Autopilot lanes are left to
+`autopilot --tidy`. Run it from your own terminal, outside the lanes it removes.
+EOF
+}
+
+die() { print -u2 -r -- "lane-tidy: $*"; exit 1 }
+
+dry=0 unmerged=0 repo_dir=''
+typeset -a only
+while (( $# )); do
+  case $1 in
+    --dry-run) dry=1; shift ;;
+    --delete-unmerged) unmerged=1; shift ;;
+    --lane) (( $# >= 2 )) || die "--lane needs a name"; only+=($2); shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option $1 (try -h)" ;;
+    *) [[ -z $repo_dir ]] || die "one repo at a time"; repo_dir=$1; shift ;;
+  esac
+done
+
+for c in git jq gh; do (( $+commands[$c] )) || die "needs $c"; done
+start_dir=${PWD:A}
+[[ -n $repo_dir ]] || repo_dir=$PWD
+[[ -d $repo_dir ]] || die "no such folder: $repo_dir"
+reg=$HOME/.claude/worktree-registry.json
+[[ -r $reg ]] || die "no registry at $reg"
+
+# The repo: a main checkout whose config holds only data keys. No git runs before that check.
+find_git "$repo_dir" || die "not inside a git checkout: $repo_dir"
+repo_git=("${reply[@]}")
+(( $#repo_git == 2 )) || die "$repo_dir is in a worktree lane; run it on the main checkout: ${repo_git[2]:h}"
+repo_dir=${repo_git[1]}
+git_config_ok "${repo_git[2]}" \
+  || die "refusing $repo_dir: its git config has keys outside the allowlist; check them by hand (cfg_ok_pat)"
+cd "$repo_dir" || die "can't cd to $repo_dir"
+
+# ---- candidates from the registry ------------------------------------------------------
+# One line per row: index, status, a(utopilot)|n, branch, repo_path, worktree_path. Empty
+# fields become "-", because tab is IFS whitespace and an empty field would collapse.
+raw=$(jq -r '.worktrees | to_entries[] | [
+      (.key | tostring),
+      (.value.status // "" | tostring | if . == "" then "-" else . end),
+      (if (.value.notes // "" | tostring | startswith("autopilot")) then "a" else "n" end),
+      (.value.branch // "" | tostring | if . == "" then "-" else . end),
+      (.value.repo_path // "" | tostring | if . == "" then "-" else . end),
+      (.value.worktree_path // "" | tostring | if . == "" then "-" else . end)
+    ] | @tsv' "$reg") || die "can't read the rows in $reg"
+
+typeset -a trees auto_trees active_trees
+typeset -A tree_rows row_branch row_state row_path
+for row in ${(f)raw}; do
+  IFS=$'\t' read -r idx rst kind br rp wtp <<< "$row"
+  [[ $rp == /* && ${rp:A} == $repo_dir && $wtp == /* ]] || continue
+  wt=${wtp:A}
+  case $rst in
+    active) active_trees+=($wt) ;;
+    merged|abandoned)
+      # A row whose tree is gone is history, not work.
+      [[ -d $wt ]] || continue
+      if [[ $kind == a ]]; then
+        (( ${auto_trees[(Ie)$wt]} )) || auto_trees+=($wt)
+      else
+        (( ${trees[(Ie)$wt]} )) || trees+=($wt)
+        tree_rows[$wt]+="$idx "
+        row_branch[$idx]=$br row_state[$idx]=$rst row_path[$idx]=$wtp
+      fi ;;
+  esac
+done
+
+if (( $#only )); then
+  for n in $only; do
+    (( ${${trees:t}[(Ie)$n]} || ${${auto_trees:t}[(Ie)$n]} )) \
+      || print -r -- "lane-tidy: no merged or abandoned lane named $n is on disk for $repo_dir"
+  done
+  typeset -a named
+  named=(); for wt in $trees; do (( ${only[(Ie)${wt:t}]} )) && named+=($wt); done; trees=($named)
+  named=(); for wt in $auto_trees; do (( ${only[(Ie)${wt:t}]} )) && named+=($wt); done; auto_trees=($named)
+elif (( ! $#trees && ! $#auto_trees )); then
+  print -r -- "lane-tidy: no merged or abandoned lanes of $repo_dir are on disk"
+  exit 0
+fi
+
+say() { print -r -- "${(r:7:)1} $name: $2" }
+
+for wt in $auto_trees; do
+  (( ${trees[(Ie)$wt]} )) && continue
+  name=${wt:t}; say skip "an autopilot lane; \`autopilot --tidy\` handles it"
+done
+(( $#trees )) || exit 0
+
+# The repo's worktrees, from the main checkout's side.
+typeset -a known
+known=(${${(M)${(f)"$(sgit -C "$repo_dir" worktree list --porcelain)"}:#worktree *}#worktree })
+known=(${known:A})
+
+default_br=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name) && [[ -n $default_br ]] \
+  || die "gh couldn't read the repo's default branch (gh auth status?)"
+
+# ---- the stack -------------------------------------------------------------------------
+proj_re='^[a-z0-9][a-z0-9_-]*$'
+ctx_re='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+
+# state_field <tree> <key>: a string field of the tree's .dev-stack.json, or nothing.
+state_field() {
+  [[ -f $1/.dev-stack.json && ! -L $1/.dev-stack.json ]] || return 0
+  jq -r --arg k "$2" '.[$k] | strings' "$1/.dev-stack.json" 2>/dev/null
+}
+# env_project <tree>: the last COMPOSE_PROJECT_NAME in the tree's .env.local, or nothing.
+env_project() {
+  [[ -f $1/.env.local && ! -L $1/.env.local ]] || return 0
+  sed -n 's/^COMPOSE_PROJECT_NAME=\(.*\)$/\1/p' "$1/.env.local" | tail -1
+}
+
+# docker, always at the daemon the state file names (DK), never the terminal's.
+typeset -a DK
+dk0() { env -u DOCKER_HOST -u DOCKER_CONTEXT docker "$@" }
+dk() { dk0 "${DK[@]}" "$@" }
+# stack_list <ps -aq|network ls -q|volume ls -q>: sets reply to the project's resources.
+stack_list() {
+  local o
+  o=$(dk "$@" --filter "label=com.docker.compose.project=$proj") || return 1
+  reply=(${(f)o})
+}
+
+# ---- one lane --------------------------------------------------------------------------
+# Returns 0 when the lane was tidied (or would be), 1 when it was kept, 2 when a step
+# failed after the checks passed.
+tidy_lane() {
+  local wt=$1 name=${1:t}
+  local f gd='' link='' idx pick='' cur rst pr num state head base when st_out
+  local -a G
+
+  # Where it is, and whether it is a lane at all. Nothing in the tree is read before this.
+  [[ $wt == $repo_dir ]] && { say skip "it's the main checkout, not a lane"; return 1 }
+  [[ ${wt:h} == $repo_dir-worktrees || ${wt:h} == $repo_dir/.claude/worktrees ]] \
+    || { say skip "not directly under $repo_dir-worktrees or $repo_dir/.claude/worktrees"; return 1 }
+  (( ${known[(Ie)$wt]} )) || { say skip "not a worktree of $repo_dir"; return 1 }
+
+  # The session that used the tree could write its git metadata, so git never runs in the
+  # tree until its links are the standard ones, and then only as sgit against the gitdir
+  # found from the main repo's side.
+  for f in ${repo_git[2]}/worktrees/*/gitdir(N); do
+    [[ ${$(<$f):A} == $wt/.git ]] && { gd=${f:h:A}; break }
+  done
+  [[ -n $gd ]] || { say skip "no git metadata for it in ${repo_git[2]}/worktrees"; return 1 }
+  [[ -f $wt/.git && ! -L $wt/.git ]] && link=$(<$wt/.git) && link=${link#gitdir: }
+  [[ -n $link && ${link:A} == $gd ]] || { say skip "its .git file doesn't point at $gd"; return 1 }
+  [[ $(<$gd/commondir) == ../.. && ! -e $gd/config.worktree ]] \
+    || { say skip "nonstandard git metadata in $gd; check it by hand"; return 1 }
+  G=(sgit --git-dir="$gd" --work-tree="$wt")
+
+  (( ${active_trees[(Ie)$wt]} )) && { say keep "an active registry row uses this tree"; return 1 }
+  [[ $start_dir == $wt || $start_dir == $wt/* ]] \
+    && { say skip "your shell is inside it; cd out and run it again"; return 1 }
+
+  # The row: the last merged or abandoned one for this tree that names its branch.
+  cur=$($G branch --show-current)
+  [[ -n $cur ]] || { say keep "its HEAD is detached, so no registry row's branch matches"; return 1 }
+  for idx in ${=tree_rows[$wt]}; do [[ ${row_branch[$idx]} == $cur ]] && pick=$idx; done
+  [[ -n $pick ]] \
+    || { say keep "it's on branch $cur, which no merged or abandoned row for this tree names"; return 1 }
+  rst=${row_state[$pick]}
+
+  # The PR. GitHub decides whether the lane is done; the row only nominated it.
+  pr=$(gh pr list --head "$cur" --state all --limit 1 --json number,state,headRefOid,baseRefName,mergedAt,closedAt) \
+    || { say skip "gh couldn't look up $cur"; return 1 }
+  num=$(jq -r '.[0].number // empty' <<< "$pr")
+  state=$(jq -r '.[0].state // empty' <<< "$pr")
+  head=$(jq -r '.[0].headRefOid // empty' <<< "$pr")
+  base=$(jq -r '.[0].baseRefName // empty' <<< "$pr")
+  when=$(jq -r '.[0].mergedAt // .[0].closedAt // empty' <<< "$pr")
+  [[ -n $num ]] || { say keep "no PR for $cur"; return 1 }
+  [[ $state == OPEN ]] && { say keep "PR #$num is open, though the registry says $rst"; return 1 }
+  [[ $state == MERGED || $state == CLOSED ]] || { say skip "PR #$num is in state '$state'"; return 1 }
+  [[ $rst == merged && $state == CLOSED ]] \
+    && { say keep "the registry says merged, but PR #$num was closed unmerged; set the row to abandoned if that's right"; return 1 }
+
+  # Nothing uncommitted and nothing the PR never had. --ignore-submodules=all: a gitlink in
+  # a planted index would otherwise make status recurse into a nested repo.
+  st_out=$($G status --porcelain --ignore-submodules=all) || { say skip "git status failed in it"; return 1 }
+  [[ -z $st_out ]] || { say skip "uncommitted changes"; return 1 }
+  [[ $($G rev-parse HEAD) == $head ]] || { say skip "HEAD isn't PR #$num's last head; unpushed work?"; return 1 }
+  # `git worktree remove` refuses a locked tree. Checked now, because the stack goes first.
+  # (It also refuses populated submodules, but those put submodule.* keys in the repo
+  # config, which git_config_ok has already refused.)
+  [[ ! -e $gd/locked ]] || { say skip "the worktree is locked (git worktree unlock)"; return 1 }
+
+  # The branch goes only when GitHub says its commits reached the default branch.
+  local del=1 why=''
+  if [[ $state == CLOSED ]]; then del=$unmerged why="PR #$num was closed unmerged"
+  elif [[ $base != $default_br ]]; then del=$unmerged why="PR #$num merged into $base, not $default_br"
+  fi
+
+  # The stack, as the tree's state file names it.
+  local sf=$wt/.dev-stack.json proj rt wpath envp sroot k
+  envp=$(env_project $wt)
+  if [[ ! -e $sf && ! -L $sf ]]; then
+    [[ -n $envp ]] && envp=".env.local names project $envp" || envp="no project in .env.local either"
+    say keep "no .dev-stack.json, so its stack can't be identified ($envp). PR #$num is ${state:l} and the tree is clean; only the stack is in question"
+    return 1
+  fi
+  [[ -f $sf && ! -L $sf ]] || { say skip ".dev-stack.json isn't a plain file"; return 1 }
+  jq -e 'type == "object"' $sf >/dev/null 2>&1 || { say skip "can't parse .dev-stack.json"; return 1 }
+  proj=$(state_field $wt composeProjectName) rt=$(state_field $wt dockerRuntime)
+  wpath=$(state_field $wt worktreePath) sroot=$(state_field $wt storageLocalRoot)
+  [[ $proj =~ $proj_re ]] \
+    || { say skip ".dev-stack.json's composeProjectName isn't a compose project name: '$proj'"; return 1 }
+  [[ -n $wpath && ${wpath:A} == $wt ]] \
+    || { say skip ".dev-stack.json was written for ${wpath:-no tree}, not this one"; return 1 }
+  [[ -z $envp || $envp == $proj ]] \
+    || { say skip ".env.local names project $envp and .dev-stack.json names $proj; work out which stack is live"; return 1 }
+  for k in $known; do
+    [[ $k == $wt ]] && continue
+    [[ $(state_field $k composeProjectName) == $proj || $(env_project $k) == $proj ]] \
+      && { say skip "stack $proj is also named by $k"; return 1 }
+  done
+
+  # The daemon that holds it.
+  (( $+commands[docker] )) || { say keep "docker isn't installed here, so stack $proj can't be torn down"; return 1 }
+  case $rt in
+    colima) DK=(-H "unix://$HOME/.colima/default/docker.sock") ;;
+    custom:*) say keep "stack $proj is on a custom docker host (${rt#custom:}); tear it down by hand"; return 1 ;;
+    '') say keep ".dev-stack.json names no docker runtime, so stack $proj can't be found"; return 1 ;;
+    *)
+      [[ $rt =~ $ctx_re ]] && dk0 context inspect "$rt" >/dev/null 2>&1 \
+        || { say keep "no docker context named '$rt' (the runtime in .dev-stack.json), so stack $proj can't be found"; return 1 }
+      DK=(--context "$rt") ;;
+  esac
+  dk info >/dev/null 2>&1 || { say keep "the docker daemon for '$rt' isn't reachable; start it and run this again"; return 1 }
+
+  local -a ids nets vols
+  local id wd
+  stack_list ps -aq && ids=($reply) && stack_list network ls -q && nets=($reply) \
+    && stack_list volume ls -q && vols=($reply) \
+    || { say skip "docker couldn't list stack $proj"; return 1 }
+  for id in $ids; do
+    wd=$(dk inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $id) \
+      || { say skip "docker couldn't inspect container $id of stack $proj"; return 1 }
+    [[ -n $wd && ( ${wd:A} == $wt || ${wd:A} == $wt/* ) ]] \
+      || { say skip "stack $proj has a container started from ${wd:-an unknown folder}, not from this tree"; return 1 }
+  done
+
+  # What will be said: before (dry run) and after.
+  local stack_plan stack_done branch_plan branch_done
+  if (( $#ids + $#nets + $#vols )); then
+    stack_plan="tear down stack $proj on $rt ($#ids container(s), $#nets network(s), $#vols volume(s))"
+    stack_done="stack $proj on $rt torn down"
+  else
+    stack_plan="stack $proj on $rt is already gone"
+    stack_done="stack $proj on $rt was already gone"
+  fi
+  if (( del )); then
+    branch_plan="delete branch $cur" branch_done="branch $cur deleted"
+  else
+    branch_plan="keep branch $cur ($why; --delete-unmerged deletes it)"
+    branch_done="branch $cur kept ($why; --delete-unmerged deletes it)"
+  fi
+
+  if (( dry )); then
+    say would "$stack_plan; remove the tree; $branch_plan (PR #$num ${state:l})"
+    return 0
+  fi
+
+  # Every check passed. The stack goes first, and the tree only once nothing of it is left.
+  if (( $#ids )); then
+    dk stop $ids >/dev/null 2>&1
+    dk rm -f -v $ids >/dev/null
+  fi
+  (( $#nets )) && dk network rm $nets >/dev/null
+  (( $#vols )) && dk volume rm $vols >/dev/null
+  stack_list ps -aq && ids=($reply) && stack_list network ls -q && nets=($reply) \
+    && stack_list volume ls -q && vols=($reply) \
+    || { say fail "docker couldn't confirm stack $proj is gone; the tree is kept"; return 2 }
+  (( $#ids + $#nets + $#vols == 0 )) \
+    || { say fail "stack $proj still has $#ids container(s), $#nets network(s), $#vols volume(s); the tree is kept"; return 2 }
+
+  # From the main checkout, never from inside the tree.
+  sgit -C "$repo_dir" worktree remove "$wt" \
+    || { say fail "stack $proj is torn down, but git worktree remove refused; the tree is kept"; return 2 }
+  if (( del )); then
+    sgit -C "$repo_dir" branch -D "$cur" >/dev/null \
+      || branch_done="branch $cur could NOT be deleted"
+  fi
+
+  # The row is found again by the rule that picked it, not by the index read at the start:
+  # other sessions add rows while this runs. Written in place, so the file keeps its inode.
+  local st stamp out
+  [[ $state == MERGED ]] && st=merged stamp=merged_at || st=abandoned stamp=abandoned_at
+  out=$(jq --arg w "${row_path[$pick]}" --arg b "$cur" --arg s $st --arg k $stamp \
+      --arg t "${when:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
+      --arg n " | lane-tidy: PR #$num ${state:l}; $stack_done; tree removed; $branch_done." '
+    (.worktrees | to_entries | map(select(
+        .value.worktree_path == $w and .value.branch == $b
+        and (.value.status == "merged" or .value.status == "abandoned")
+        and (.value.notes // "" | tostring | startswith("autopilot") | not))) | last | .key) as $i
+    | if $i == null then error("row gone")
+      else .worktrees[$i] |= (.status = $s | .[$k] //= $t | .port_offset = null | .notes = ((.notes // "") + $n))
+      end' "$reg") \
+    && print -r -- "$out" > "$reg" \
+    || say warn "removed, but its registry row could not be updated"
+
+  say done "PR #$num ${state:l}; $stack_done; tree removed; $branch_done"
+  [[ -e $wt ]] && say warn "git removed the worktree, but $wt is still on disk"
+  [[ -n $sroot && ${sroot:A} != $wt/* && -e $sroot ]] && say note "its media root $sroot is outside the tree and was left in place"
+  return 0
+}
+
+tidied=0 kept=0 failed=0
+for wt in $trees; do
+  tidy_lane $wt
+  case $? in
+    0) (( tidied++ )) ;;
+    1) (( kept++ )) ;;
+    *) (( failed++ )) ;;
+  esac
+done
+
+if (( dry )); then
+  print -r -- "lane-tidy: dry run, nothing changed; $tidied lane(s) would be tidied, $kept kept"
+else
+  (( failed )) && tail=", $failed failed part-way" || tail=''
+  print -r -- "lane-tidy: $tidied lane(s) tidied, $kept kept$tail"
+fi
+(( failed == 0 ))
